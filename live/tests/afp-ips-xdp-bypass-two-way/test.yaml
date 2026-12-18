@@ -1,0 +1,73 @@
+environment: inline
+
+requires:
+  command:
+    - python3
+    - jq
+  features:
+    - XDP
+  files:
+    - ebpf/xdp_filter.bpf
+
+args:
+  - --af-packet
+  # Short bypassed timeout: the exchange in client.py lasts longer than half of
+  # it, the threshold for downgrading a bypassed flow whose packets still reach
+  # Suricata.
+  - --set flow-timeouts.tcp.bypassed=6
+
+before: |
+  set -e
+  # include.yaml can only expand ${OUTDIR}/${TESTDIR}; stage the XDP object there.
+  cp ${SRCDIR}/ebpf/xdp_filter.bpf ${OUTDIR}/xdp_filter.bpf
+
+server: |
+  exec ip netns exec server0 python3 ${TESTDIR}/server.py
+
+client: |
+  exec ip netns exec client0 python3 ${TESTDIR}/client.py
+
+checks:
+  # The flow was bypassed by the rule.
+  - filter:
+      count: 1
+      match:
+        event_type: alert
+        alert.signature_id: 1
+        metadata.flowbits[0]: "bypassed"
+
+  # The flow stayed bypassed by the capture method until its end. If the server
+  # to client direction is not forwarded by XDP, its packets reach Suricata and
+  # downgrade the flow to local bypass.
+  - filter:
+      count: 1
+      match:
+        event_type: flow
+        dest_port: 7000
+        flow.state: bypassed
+        flow.bypass: capture
+
+  - stats:
+      flow.end.state.capture_bypassed: 1
+
+  # Both directions were forwarded by XDP: the capture method counted the
+  # packets of each direction. The client sends more than 100 messages after
+  # the bypass, each one echoed back.
+  - shell:
+      args: |
+        flow=$(jq -c 'select(.event_type == "flow" and .dest_port == 7000)' eve.json)
+        test -n "${flow}"
+        toserver=$(echo "${flow}" | jq '.flow.bypassed.pkts_toserver // 0')
+        toclient=$(echo "${flow}" | jq '.flow.bypassed.pkts_toclient // 0')
+        echo "bypassed pkts_toserver=${toserver} pkts_toclient=${toclient}" >&2
+        test "${toserver}" -ge 50
+        test "${toclient}" -ge 50
+
+  # Server to client packets did not keep reaching Suricata after the bypass:
+  # only the few seen before the bypass took effect.
+  - shell:
+      args: |
+        flow=$(jq -c 'select(.event_type == "flow" and .dest_port == 7000)' eve.json)
+        local_toclient=$(echo "${flow}" | jq '.flow.pkts_toclient - (.flow.bypassed.pkts_toclient // 0)')
+        echo "pkts_toclient seen by Suricata=${local_toclient}" >&2
+        test "${local_toclient}" -le 30

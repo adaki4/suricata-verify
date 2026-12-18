@@ -1,0 +1,2 @@
+# Bypass the flow on the first client message.
+alert tcp any any -> any 7000 (flow:to_server; content:"BYPASS"; bypass; flowbits:set,bypassed; sid:1; rev:1;)
